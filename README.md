@@ -153,6 +153,11 @@ symmetry-unified-backend/
 │   │       └── registry.py    # Single source of truth for models
 │   ├── core/
 │   │   └── settings.py        # All configurable thresholds
+│   ├── engines/               # Model adapters behind one interface
+│   │   ├── base.py            # ModelAdapter, GenerationRequest/Result
+│   │   ├── local_slm.py       # Local SLM via an OpenAI-compatible server (Ollama)
+│   │   ├── cloud_llm.py       # Hosted LLM via any OpenAI-compatible endpoint
+│   │   └── selection.py       # Cheapest-model selector with per-language-pair overrides
 │   ├── routers/               # API route handlers
 │   ├── services/              # Business logic
 │   │   ├── article_parser.py        # Wikipedia HTML → Article model
@@ -219,6 +224,61 @@ symmetry-unified-backend/
 |--------|------|-------------|
 | GET | `/operations/{source_language}/{title}` | Analyze article across 6 languages with quality scoring |
 
+#### API v2
+
+All v2 endpoints accept the same `ComparisonRequest` and return the published `ComparisonResponse` described in [docs/api-v2/api-v2-response-schema.md](docs/api-v2/api-v2-response-schema.md). Failures return an `ErrorResponse`, and every response carries an `X-Request-ID` header.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/symmetry/v2/compare/llm-vs-wikipedia` | Label each statement of an LLM answer as `supported`, `contradicted` or `not_found` against a Wikipedia article, with confidence and quoted evidence |
+| POST | `/symmetry/v2/compare` | Generic comparison (`501` until implemented) |
+| POST | `/symmetry/v2/compare/llm-vs-llm` | Compare two or more LLM answers to one prompt and highlight where they disagree |
+
+**LLM vs Wikipedia.** Send one `llm_output` source with the answer as `text` and one `wikipedia` source by `url` (or `title` plus `language`, optionally `revision_id`):
+
+```json
+{
+  "mode": "llm_vs_wikipedia",
+  "sources": [
+    {"id": "a", "kind": "llm_output", "text": "The Eiffel Tower was completed in 1889. It is 400 metres tall."},
+    {"id": "b", "kind": "wikipedia", "url": "https://en.wikipedia.org/wiki/Eiffel_Tower"}
+  ]
+}
+```
+
+- **Choose the check with `strategy`; the route stays the same.** `null` means the default.
+
+  | `strategy` | What it does | Needs | `score_basis` |
+  |---|---|---|---|
+  | `factual_consistency` (default) | A language model labels each statement `supported`, `contradicted` or `not_found`, with its confidence and a quoted passage | A model in `llm_models.toml` (see the model selection section below); `engines` lists catalog ids, empty means the cheapest usable model | `model_reported` |
+  | `semantic_similarity` | The embedding model (LaBSE by default) finds each statement's closest article sentence: `supported` at or above `options.similarity_threshold` (default `SIMILARITY_THRESHOLD`), `partial` above `options.partial_threshold` if set, otherwise `not_found` | Nothing extra: no API key. `engines` must be empty | `cosine_similarity` |
+
+  `semantic_similarity` measures similar meaning, not truth: "400 metres tall" and "330 metres tall" score high, so it never reports `contradicted`. An unknown strategy, or one the requested engines cannot run, gets `422 unsupported_strategy` with the available ids in `details`.
+- **Adding a strategy:** register it in `app/strategies/` and add a `StrategyProfile` in `app/services/v2_strategies.py`. No route or schema change is needed, and the Swagger description lists it automatically.
+- `not_found` means the article did not address the statement. **It does not mean the statement is false.**
+- If one of several engines fails, the response is `200` with `status: "partial"` and the failure in `errors`. If every engine fails, the article is missing (`404`), or no engine is configured (`503`), an `ErrorResponse` is returned.
+- Limits: `factual_consistency` checks only the first 12,000 characters of the article, so a claim backed later in a long article can come back `not_found`. `generate_with`, `pivot_language` and direction `both` are not supported yet. Statements are not aligned to Wikipedia sentences yet (`alignments` is empty).
+- Wikipedia text is CC BY-SA 4.0. Show the source's `attribution` wherever its text or evidence is displayed.
+
+**LLM vs LLM.** Send two or more `llm_output` sources, each with an answer as `text` (the `prompt` is optional and echoed back):
+
+```json
+{
+  "mode": "llm_vs_llm",
+  "prompt": "Tell me about the Eiffel Tower.",
+  "sources": [
+    {"id": "a", "kind": "llm_output", "text": "The Eiffel Tower was completed in 1889. It is about 330 metres tall."},
+    {"id": "b", "kind": "llm_output", "text": "The tower was finished in 1889. It was designed by Gustave Eiffel's company."}
+  ]
+}
+```
+
+- Every pair of answers gets one result (3 answers give 3 pairs). Within a pair, every sentence of both answers is labelled against the other answer (`direction: "both"`): `supported`, `partial` (only with `options.partial_threshold`) or `not_found`, with `best_match_similarity` and the matching sentence of the other answer as `counterpart_statement` evidence. `overall_score` is the mean similarity.
+- The pair's `alignments` are the disagreements to highlight: `equal` and `modified` pair two sentences, `missing` is only in the first answer, `added` only in the second.
+- The strategy is `semantic_similarity` (the default, and the only one offered here so far). It needs no API key and `engines` must be empty. **Similar meaning is not agreement on facts**: "located in Paris" and "located in Berlin" score as similar, and agreement between models is not proof that they are right.
+- If one pair cannot be compared, the response is `200` with `status: "partial"`; if none can be, an `ErrorResponse` is returned.
+- Not supported yet: generating the answers on the server (`generate_with`), which needs the multi-engine fan-out with per-engine errors; direction `first_to_second`; `pivot_language`.
+
 ---
 
 ### Backend Configuration
@@ -236,6 +296,48 @@ FASTAPI_DEBUG=false
 ```
 
 See [docs/similarity-threshold-algorithm.md](docs/similarity-threshold-algorithm.md) for the full threshold reference.
+
+#### Local SLM engine
+
+The `local_slm` adapter (`app/engines/local_slm.py`) runs a small language model on your machine through any OpenAI-compatible server (Ollama, LM Studio, llama.cpp). Set the endpoint in `.env`:
+
+```env
+LOCAL_SLM_BASE_URL=http://localhost:11434/v1
+```
+
+With Ollama, pull a model first (`ollama pull qwen2.5:1.5b`), then build the adapter with `get_adapter("local_slm", "qwen2.5:1.5b")`. Failures raise typed `AdapterError`s: an unreachable server or a rejected request, a timeout or 5xx/429 (retryable), and a bad model name or refused credentials (config errors).
+
+To run the live test against a real server: `LOCAL_SLM_TEST_MODEL=qwen2.5:1.5b python -m pytest tests/test_local_slm_adapter.py -m integration`.
+
+#### Cloud LLM engine and model selection
+
+The `cloud_llm` adapter (`app/engines/cloud_llm.py`) calls a hosted model through any OpenAI-compatible endpoint (OpenAI, Mistral, Qwen, OpenRouter, ...). The provider is configuration, not code:
+
+```python
+get_adapter(
+    "cloud_llm", "<model name>",
+    base_url="https://api.mistral.ai/v1",   # required
+    api_key_env="MISTRAL_API_KEY",           # the NAME of the environment variable
+    price_per_1m_input=0.0, price_per_1m_output=0.0,  # optional; adds usage["cost_usd"]
+)
+```
+
+- **API keys are read from environment variables only.** `api_key_env` names the variable. A raw `api_key` argument is refused, and the key never appears in errors, logs or the adapter's config. Put keys in `.env` (git-ignored) or your shell, never in a committed file.
+- A missing key raises `AdapterConfigError` naming the variable. 429 and 5xx are retryable; 401/403 and 404 are config errors.
+- Models that need `max_completion_tokens` or reject a temperature value are supported with `max_tokens_param="max_completion_tokens"` and `omit_temperature=True`.
+- To run the opt-in live tests against a real endpoint (the key comes from `.env` or your shell): `CLOUD_LLM_TEST_MODEL=<model id> CLOUD_LLM_TEST_BASE_URL=<endpoint> CLOUD_LLM_TEST_KEY_ENV=<key variable name> python -m pytest tests/test_cloud_llm_live.py`. Checked against NVIDIA's free hosted API (`https://integrate.api.nvidia.com/v1`, key variable `NVIDIA_API_KEY`).
+
+**Cost-based selection.** `ModelSelector` (`app/engines/selection.py`) calls the cheapest model by default (input price plus output price per 1M tokens) and uses a higher-tier model only for the language pairs you list as overrides. Copy `symmetry-unified-backend/llm_models.example.toml` to `llm_models.toml`, fill in the model names and the prices from each provider's pricing page, then:
+
+```python
+selector = load_selector()                       # reads llm_models.toml (or LLM_MODELS_PATH)
+result = await selector.generate(request, "en", "sw")                  # cheapest, or the override
+result = await selector.generate(request, "en", "sw", fallback=True)   # on failure, try the next model
+```
+
+- A language pair with an override (`"en->sw" = ["strong-model"]`) uses only the models listed for it. Every other pair uses the cheapest model. Models whose key is not set are skipped.
+- Fallback is off by default, because moving to a pricier model silently raises cost. With `fallback=True` any failure (bad key, unknown model, unreachable server, timeout, rate limit) moves to the next model. If every model fails, the last error is raised and its message lists the earlier failures.
+- `result.model` names the model that answered. Prices are required for every non-local model, so a forgotten price is an error, not a free model.
 
 #### Dependencies
 
